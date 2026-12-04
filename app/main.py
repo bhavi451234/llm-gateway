@@ -1,11 +1,77 @@
+import time
+import uuid
+
+import httpx
 from fastapi import FastAPI
 from pydantic import BaseModel
 
+from app.schemas import (
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    ChatMessage,
+    Choice,
+    Usage,
+)
+
+OLLAMA_URL = "http://localhost:11434"
 
 app = FastAPI(title="LLM Gateway")
 
+
 class HealthResponse(BaseModel):
     status: str
+
+
 @app.get("/health")
 async def health() -> HealthResponse:
     return HealthResponse(status="ok")
+
+
+def to_ollama_payload(request: ChatCompletionRequest) -> dict:
+    options = {}
+    if request.temperature is not None:
+        options["temperature"] = request.temperature
+    if request.max_tokens is not None:
+        options["num_predict"] = request.max_tokens
+
+    return {
+        "model": request.model,
+        "messages": [message.model_dump() for message in request.messages],
+        "stream": False,
+        "options": options,
+    }
+
+
+def from_ollama_response(data: dict, model: str) -> ChatCompletionResponse:
+    prompt_tokens = data.get("prompt_eval_count", 0)
+    completion_tokens = data.get("eval_count", 0)
+
+    return ChatCompletionResponse(
+        id=f"chatcmpl-{uuid.uuid4().hex}",
+        created=int(time.time()),
+        model=model,
+        choices=[
+            Choice(
+                index=0,
+                message=ChatMessage(role="assistant", content=data["message"]["content"]),
+                finish_reason=data.get("done_reason", "stop"),
+            )
+        ],
+        usage=Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+        ),
+    )
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(request: ChatCompletionRequest) -> ChatCompletionResponse:
+    payload = to_ollama_payload(request)
+
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        response = await client.post(f"{OLLAMA_URL}/api/chat", json=payload)
+        response.raise_for_status()
+        data = response.json()
+
+    return from_ollama_response(data, request.model)
