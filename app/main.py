@@ -70,7 +70,7 @@ async def chat_completions(request: ChatCompletionRequest) -> ChatCompletionResp
     payload = to_ollama_payload(request)
 
     try:
-        async with httpx.AsyncClient(timeout=0.01) as client:
+        async with httpx.AsyncClient(timeout=60.0) as client:
             response = await client.post(f"{OLLAMA_URL}/api/chat", json=payload)
             response.raise_for_status()
             data = response.json()
@@ -79,6 +79,8 @@ async def chat_completions(request: ChatCompletionRequest) -> ChatCompletionResp
     except httpx.TimeoutException:
         raise HTTPException(status_code=504, detail="Ollama timed out")
     except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            raise HTTPException(status_code=404, detail=f"Model '{request.model}' not found")
         raise HTTPException(
             status_code=502,
             detail=f"Ollama returned {exc.response.status_code}: {exc.response.text}",
