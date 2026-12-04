@@ -2,7 +2,7 @@ import time
 import uuid
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 from app.schemas import (
@@ -69,9 +69,19 @@ def from_ollama_response(data: dict, model: str) -> ChatCompletionResponse:
 async def chat_completions(request: ChatCompletionRequest) -> ChatCompletionResponse:
     payload = to_ollama_payload(request)
 
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        response = await client.post(f"{OLLAMA_URL}/api/chat", json=payload)
-        response.raise_for_status()
-        data = response.json()
+    try:
+        async with httpx.AsyncClient(timeout=0.01) as client:
+            response = await client.post(f"{OLLAMA_URL}/api/chat", json=payload)
+            response.raise_for_status()
+            data = response.json()
+    except httpx.ConnectError:
+        raise HTTPException(status_code=502, detail="Ollama is unavailable")
+    except httpx.TimeoutException:
+        raise HTTPException(status_code=504, detail="Ollama timed out")
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Ollama returned {exc.response.status_code}: {exc.response.text}",
+        )
 
     return from_ollama_response(data, request.model)
