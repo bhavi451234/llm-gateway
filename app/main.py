@@ -13,7 +13,8 @@ from app.schemas import (
     Usage,
 )
 
-OLLAMA_URL = "http://localhost:11434"
+from app.config import settings
+
 
 app = FastAPI(title="LLM Gateway")
 
@@ -70,8 +71,8 @@ async def chat_completions(request: ChatCompletionRequest) -> ChatCompletionResp
     payload = to_ollama_payload(request)
 
     try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            response = await client.post(f"{OLLAMA_URL}/api/chat", json=payload)
+        async with httpx.AsyncClient(timeout=settings.request_timeout) as client:
+            response = await client.post(f"{settings.ollama_url}/api/chat", json=payload)
             response.raise_for_status()
             data = response.json()
     except httpx.ConnectError:
