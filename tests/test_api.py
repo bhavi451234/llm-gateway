@@ -1,0 +1,72 @@
+import pytest
+from fastapi.testclient import TestClient
+
+import app.main as main
+from app.providers.base import ModelNotFound, Provider, ProviderTimeout, ProviderUnavailable
+from app.schemas import ChatCompletionResponse, ChatMessage, Choice, Usage
+
+client = TestClient(main.app)
+
+BODY = {"model": "llama3.2:3b", "messages": [{"role": "user", "content": "hi"}]}
+
+
+class FakeProvider(Provider):
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+
+    async def chat(self, request):
+        if self.error is not None:
+            raise self.error
+        return ChatCompletionResponse(
+            id="chatcmpl-test",
+            created=0,
+            model=request.model,
+            choices=[
+                Choice(
+                    index=0,
+                    message=ChatMessage(role="assistant", content="fake reply"),
+                    finish_reason="stop",
+                )
+            ],
+            usage=Usage(prompt_tokens=1, completion_tokens=2, total_tokens=3),
+        )
+
+
+def test_health():
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+def test_chat_returns_provider_response(monkeypatch):
+    monkeypatch.setattr(main, "provider", FakeProvider())
+
+    response = client.post("/v1/chat/completions", json=BODY)
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "fake reply"
+
+
+def test_missing_model_returns_422():
+    response = client.post("/v1/chat/completions", json={"messages": []})
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "error, expected_status",
+    [
+        (ModelNotFound("Model 'x' not found"), 404),
+        (ProviderTimeout("Ollama timed out"), 504),
+        (ProviderUnavailable("Ollama is unavailable"), 502),
+    ],
+)
+def test_provider_errors_map_to_status_codes(monkeypatch, error, expected_status):
+    monkeypatch.setattr(main, "provider", FakeProvider(error=error))
+
+    response = client.post("/v1/chat/completions", json=BODY)
+
+    assert response.status_code == expected_status
+    assert response.json()["detail"] == str(error)
+    
