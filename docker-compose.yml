@@ -1,0 +1,10 @@
+services:
+  gateway:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      OLLAMA_URL: http://host.docker.internal:11434
+      REQUEST_TIMEOUT: "60"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
