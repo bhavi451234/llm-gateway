@@ -30,3 +30,9 @@ jobs:
 
       - name: Build image
         run: docker build -t llm-gateway .
+
+      - name: Smoke test
+        run: |
+          docker run -d --name gateway -p 8000:8000 llm-gateway
+          sleep 3
+          curl --fail http://localhost:8000/health
