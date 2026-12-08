@@ -3,8 +3,15 @@ from fastapi.testclient import TestClient
 
 import app.main as main
 from app.providers.base import ModelNotFound, Provider, ProviderTimeout, ProviderUnavailable
-from app.schemas import ChatCompletionResponse, ChatMessage, Choice, Usage
-
+from app.schemas import (
+    ChatCompletionChunk,
+    ChatCompletionResponse,
+    ChatMessage,
+    Choice,
+    ChunkChoice,
+    DeltaMessage,
+    Usage,
+)
 client = TestClient(main.app)
 
 BODY = {"model": "llama3.2:3b", "messages": [{"role": "user", "content": "hi"}]}
@@ -29,6 +36,16 @@ class FakeProvider(Provider):
                 )
             ],
             usage=Usage(prompt_tokens=1, completion_tokens=2, total_tokens=3),
+        )
+
+    async def chat_stream(self, request):
+        if self.error is not None:
+            raise self.error
+        yield ChatCompletionChunk(
+            id="chatcmpl-test",
+            created=0,
+            model=request.model,
+            choices=[ChunkChoice(index=0, delta=DeltaMessage(role="assistant", content="fake reply"))],
         )
 
 
