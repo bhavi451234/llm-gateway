@@ -1,10 +1,19 @@
 import pytest
 from fastapi.testclient import TestClient
 
+import json
+
 import app.main as main
 from app.providers.base import ModelNotFound, Provider, ProviderTimeout, ProviderUnavailable
-from app.schemas import ChatCompletionResponse, ChatMessage, Choice, Usage
-
+from app.schemas import (
+    ChatCompletionChunk,
+    ChatCompletionResponse,
+    ChatMessage,
+    Choice,
+    ChunkChoice,
+    DeltaMessage,
+    Usage,
+)
 client = TestClient(main.app)
 
 BODY = {"model": "llama3.2:3b", "messages": [{"role": "user", "content": "hi"}]}
@@ -29,6 +38,16 @@ class FakeProvider(Provider):
                 )
             ],
             usage=Usage(prompt_tokens=1, completion_tokens=2, total_tokens=3),
+        )
+
+    async def chat_stream(self, request):
+        if self.error is not None:
+            raise self.error
+        yield ChatCompletionChunk(
+            id="chatcmpl-test",
+            created=0,
+            model=request.model,
+            choices=[ChunkChoice(index=0, delta=DeltaMessage(role="assistant", content="fake reply"))],
         )
 
 
@@ -69,4 +88,57 @@ def test_provider_errors_map_to_status_codes(monkeypatch, error, expected_status
 
     assert response.status_code == expected_status
     assert response.json()["detail"] == str(error)
+
+
+STREAM_BODY = {**BODY, "stream": True}
+
+
+def parse_sse(text: str) -> list[str]:
+    return [event.removeprefix("data: ") for event in text.split("\n\n") if event]
+
+
+class FailsMidStreamProvider(FakeProvider):
+    async def chat_stream(self, request):
+        yield ChatCompletionChunk(
+            id="chatcmpl-test",
+            created=0,
+            model=request.model,
+            choices=[ChunkChoice(index=0, delta=DeltaMessage(role="assistant", content="partial"))],
+        )
+        raise ProviderUnavailable("Ollama is unavailable")
+
+
+def test_stream_returns_sse_chunks(monkeypatch):
+    monkeypatch.setattr(main, "provider", FakeProvider())
+
+    response = client.post("/v1/chat/completions", json=STREAM_BODY)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    events = parse_sse(response.text)
+    first = json.loads(events[0])
+    assert first["object"] == "chat.completion.chunk"
+    assert first["choices"][0]["delta"]["content"] == "fake reply"
+    assert events[-1] == "[DONE]"
+
+
+def test_stream_error_before_first_chunk_returns_http_error(monkeypatch):
+    monkeypatch.setattr(main, "provider", FakeProvider(error=ModelNotFound("Model 'x' not found")))
+
+    response = client.post("/v1/chat/completions", json=STREAM_BODY)
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Model 'x' not found"
+
+
+def test_stream_error_mid_stream_sends_error_event(monkeypatch):
+    monkeypatch.setattr(main, "provider", FailsMidStreamProvider())
+
+    response = client.post("/v1/chat/completions", json=STREAM_BODY)
+
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+    assert json.loads(events[0])["choices"][0]["delta"]["content"] == "partial"
+    assert json.loads(events[-1])["error"]["message"] == "Ollama is unavailable"
+    assert "[DONE]" not in events
     
