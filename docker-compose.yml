@@ -6,9 +6,12 @@ services:
     environment:
       OLLAMA_URL: http://host.docker.internal:11434
       REQUEST_TIMEOUT: "60"
+      DATABASE_URL: postgresql+asyncpg://gateway:${POSTGRES_PASSWORD}@postgres:5432/gateway
     extra_hosts:
       - "host.docker.internal:host-gateway"
-
+    depends_on:
+      postgres:
+        condition: service_healthy
   postgres:
     image: postgres:17
     environment:
