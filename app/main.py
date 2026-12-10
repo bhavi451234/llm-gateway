@@ -1,23 +1,30 @@
 import json
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import BackgroundTasks, FastAPI
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from app.config import settings
+from app.db import engine
 from app.providers.base import ModelNotFound, ProviderError, ProviderTimeout
 from app.providers.ollama import OllamaProvider
+from app.request_log import LogEntry, RequestLogger
 from app.schemas import ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse
 
+PROVIDER_NAME = "ollama"
+
 provider = OllamaProvider(base_url=settings.ollama_url, timeout=settings.request_timeout)
+request_logger = RequestLogger()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     yield
     await provider.close()
+    await engine.dispose()
 
 
 app = FastAPI(title="LLM Gateway", lifespan=lifespan)
@@ -32,12 +39,16 @@ async def health() -> HealthResponse:
     return HealthResponse(status="ok")
 
 
-def to_http_error(exc: ProviderError) -> HTTPException:
+def elapsed_ms(start: float) -> int:
+    return int((time.perf_counter() - start) * 1000)
+
+
+def error_status(exc: ProviderError) -> int:
     if isinstance(exc, ModelNotFound):
-        return HTTPException(status_code=404, detail=str(exc))
+        return 404
     if isinstance(exc, ProviderTimeout):
-        return HTTPException(status_code=504, detail=str(exc))
-    return HTTPException(status_code=502, detail=str(exc))
+        return 504
+    return 502
 
 
 def format_sse(chunk: ChatCompletionChunk) -> str:
@@ -45,30 +56,53 @@ def format_sse(chunk: ChatCompletionChunk) -> str:
 
 
 async def sse_events(
-    first_chunk: ChatCompletionChunk, chunks: AsyncIterator[ChatCompletionChunk]
+    first_chunk: ChatCompletionChunk,
+    chunks: AsyncIterator[ChatCompletionChunk],
+    entry: LogEntry,
+    start: float,
 ) -> AsyncIterator[str]:
-    yield format_sse(first_chunk)
     try:
+        yield format_sse(first_chunk)
         async for chunk in chunks:
             yield format_sse(chunk)
+        yield "data: [DONE]\n\n"
     except ProviderError as exc:
+        entry.error = str(exc)
         error = {"error": {"message": str(exc), "type": "provider_error"}}
         yield f"data: {json.dumps(error)}\n\n"
-        return
-    yield "data: [DONE]\n\n"
+    finally:
+        entry.latency_ms = elapsed_ms(start)
 
 
 @app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
-async def chat_completions(request: ChatCompletionRequest) -> ChatCompletionResponse | StreamingResponse:
-    if request.stream:
-        chunks = provider.chat_stream(request)
-        try:
-            first_chunk = await anext(chunks)
-        except ProviderError as exc:
-            raise to_http_error(exc) from exc
-        return StreamingResponse(sse_events(first_chunk, chunks), media_type="text/event-stream")
+async def chat_completions(
+    request: ChatCompletionRequest, background_tasks: BackgroundTasks
+) -> ChatCompletionResponse | StreamingResponse | JSONResponse:
+    start = time.perf_counter()
+    entry = LogEntry(
+        model=request.model,
+        provider=PROVIDER_NAME,
+        stream=request.stream,
+        status_code=200,
+        latency_ms=0,
+    )
+    background_tasks.add_task(request_logger.log, entry)
 
     try:
-        return await provider.chat(request)
+        if request.stream:
+            chunks = provider.chat_stream(request)
+            first_chunk = await anext(chunks)
+            return StreamingResponse(
+                sse_events(first_chunk, chunks, entry, start), media_type="text/event-stream"
+            )
+
+        response = await provider.chat(request)
+        entry.prompt_tokens = response.usage.prompt_tokens
+        entry.completion_tokens = response.usage.completion_tokens
+        entry.latency_ms = elapsed_ms(start)
+        return response
     except ProviderError as exc:
-        raise to_http_error(exc) from exc
+        entry.status_code = error_status(exc)
+        entry.error = str(exc)
+        entry.latency_ms = elapsed_ms(start)
+        return JSONResponse(status_code=entry.status_code, content={"detail": str(exc)})

@@ -1,6 +1,8 @@
 import pytest
 from fastapi.testclient import TestClient
 
+from app.request_log import LogEntry
+
 import json
 
 import app.main as main
@@ -50,6 +52,19 @@ class FakeProvider(Provider):
             choices=[ChunkChoice(index=0, delta=DeltaMessage(role="assistant", content="fake reply"))],
         )
 
+class FakeLogger:
+    def __init__(self) -> None:
+        self.entries: list[LogEntry] = []
+
+    async def log(self, entry: LogEntry) -> None:
+        self.entries.append(entry)
+
+
+@pytest.fixture(autouse=True)
+def fake_logger(monkeypatch):
+    logger = FakeLogger()
+    monkeypatch.setattr(main, "request_logger", logger)
+    return logger
 
 def test_health():
     response = client.get("/health")
@@ -141,4 +156,50 @@ def test_stream_error_mid_stream_sends_error_event(monkeypatch):
     assert json.loads(events[0])["choices"][0]["delta"]["content"] == "partial"
     assert json.loads(events[-1])["error"]["message"] == "Ollama is unavailable"
     assert "[DONE]" not in events
-    
+
+
+def test_successful_chat_is_logged(fake_logger, monkeypatch):
+    monkeypatch.setattr(main, "provider", FakeProvider())
+
+    client.post("/v1/chat/completions", json=BODY)
+
+    assert len(fake_logger.entries) == 1
+    entry = fake_logger.entries[0]
+    assert entry.model == "llama3.2:3b"
+    assert entry.stream is False
+    assert entry.status_code == 200
+    assert entry.prompt_tokens == 1
+    assert entry.completion_tokens == 2
+    assert entry.error is None
+
+
+def test_provider_error_is_logged(fake_logger, monkeypatch):
+    monkeypatch.setattr(main, "provider", FakeProvider(error=ProviderTimeout("Ollama timed out")))
+
+    client.post("/v1/chat/completions", json=BODY)
+
+    entry = fake_logger.entries[0]
+    assert entry.status_code == 504
+    assert entry.error == "Ollama timed out"
+
+
+def test_stream_is_logged_without_tokens(fake_logger, monkeypatch):
+    monkeypatch.setattr(main, "provider", FakeProvider())
+
+    client.post("/v1/chat/completions", json=STREAM_BODY)
+
+    entry = fake_logger.entries[0]
+    assert entry.stream is True
+    assert entry.status_code == 200
+    assert entry.prompt_tokens is None
+    assert entry.error is None
+
+
+def test_mid_stream_error_is_logged(fake_logger, monkeypatch):
+    monkeypatch.setattr(main, "provider", FailsMidStreamProvider())
+
+    client.post("/v1/chat/completions", json=STREAM_BODY)
+
+    entry = fake_logger.entries[0]
+    assert entry.status_code == 200
+    assert entry.error == "Ollama is unavailable"
