@@ -1,120 +1,86 @@
 # LLM Gateway: Design
 
-*Last updated: 9 Dec 2026 (Week 2: streaming added)*
+*Last updated: 11 Dec 2026 (end of Week 2)*
 
 ## 1. Goal
 
 LLM Gateway is a proxy that sits between applications and LLM providers. Apps send requests to one
 **OpenAI-compatible** endpoint (`POST /v1/chat/completions`), so any app built with the OpenAI SDK can
-switch to the gateway by changing only its `base_url`. The gateway forwards the request to a provider
-(currently Ollama) and returns the answer in OpenAI's format, either in full or streamed, so providers
-can be added or swapped without changing app code. Later weeks add API keys, logging, rate limiting,
-caching and fallback in this one central place.
+switch to the gateway by changing only its `base_url` and `api_key`. The gateway authenticates the
+caller with an API key, forwards the request to a provider (currently Ollama), returns the answer in
+OpenAI's format (in full or streamed), and records every request in Postgres. Later weeks add rate
+limiting, caching, more providers and fallback in this one central place.
 
 ## 2. Non-goals (for now)
 
 - **One provider only:** Ollama. Gemini, Groq and OpenAI come in Week 3.
-- **No API keys or authentication**, no request logging, no rate limiting, no caching.
-- **No token usage in streamed responses:** `usage` is only returned when `stream` is false.
+- **No rate limiting or caching** yet (Week 3).
+- **No token usage in streamed responses:** `usage` is only returned (and logged) when `stream` is false.
+- **Not logged:** requests rejected before the route runs (422 validation errors, 401 auth failures).
 - **Text only:** `content` must be a string; images and tool calls are not supported.
 - **Unsupported request fields are ignored** (e.g. `top_p`). Supported: `model`, `messages`,
   `temperature`, `max_tokens`, `stream`.
+- **No key-management API:** keys are created with a script (`scripts/create_api_key.py`).
 
 ## 3. Architecture
 
 ```
-                 ┌──────────────── LLM Gateway ─────────────────┐
-Client ──HTTP──► │ uvicorn ──► FastAPI app ──► OllamaProvider   │ ──HTTP──► Ollama (/api/chat)
-(app / SDK)      │            (main.py)        (providers/)     │           (native on host, uses GPU)
-                 │               │                  │           │
-                 │          schemas.py         config.py        │
-                 │       (request/response)  (URL, timeout)     │
-                 └──────────────────────────────────────────────┘
+                 ┌───────────────────────── LLM Gateway ──────────────────────────┐
+Client ──HTTP──► │ uvicorn ──► FastAPI app ──► require_api_key ──► OllamaProvider │ ──HTTP──► Ollama
+(app / SDK)      │            (main.py)        (auth.py)           (providers/)   │           (native on host,
+ Bearer key      │                │                 │                             │            uses GPU)
+                 │                │ background      │ key lookup                  │
+                 │                ▼ task            ▼                             │
+                 │          RequestLogger ──────► Postgres ◄──── Alembic          │
+                 │          (request_log.py)   (requests, api_keys) (migrations/) │
+                 └────────────────────────────────────────────────────────────────┘
 ```
 
 - **uvicorn** is the server: it accepts HTTP connections on port 8000.
-- **FastAPI** is the framework: it routes requests, validates them and builds responses.
+- **FastAPI** is the framework: it routes requests, validates them, runs dependencies (the API key
+  check) and builds responses.
 - **Providers** talk to LLM backends. The routes only know the `Provider` interface.
+- **Postgres** (in docker compose, with a named volume) stores API keys and one row per request.
+  The schema is managed with **Alembic** migrations.
 - **Settings** come from environment variables, then `.env`, then defaults.
 
 ## 4. Request flow
 
-1. The client sends `POST /v1/chat/completions` with an OpenAI-format JSON body.
+1. The client sends `POST /v1/chat/completions` with an OpenAI-format JSON body and
+   `Authorization: Bearer <key>`.
 2. **Validation:** FastAPI checks the body against `ChatCompletionRequest`. If a field is missing or
    has the wrong type, it returns **422** and our code never runs.
-3. The route checks `stream`. If it is false (the default), it calls `provider.chat(request)`.
-4. **Translate in:** `OllamaProvider` converts the request to Ollama's format (`max_tokens` →
-   `options.num_predict`; optional fields are only sent if the client set them).
-5. The provider sends it to Ollama's `/api/chat` using one shared `httpx.AsyncClient`.
-6. **Translate out:** the provider converts Ollama's reply to OpenAI's format: generates `id` and
-   `created`, maps `eval_count` → `usage.completion_tokens`, `done_reason` → `finish_reason`.
-7. The route returns the `ChatCompletionResponse` and FastAPI sends it as JSON.
-8. **On failure:** the provider raises a gateway error; the route turns it into an HTTP status
-   (see Section 6).
-9. **Streaming** (`stream: true`): the route calls `provider.chat_stream()`, which reads Ollama's
-   NDJSON stream line by line and yields OpenAI-format chunks (`delta` with the new text; the same
-   `id` on every chunk; `finish_reason` on the last one). The route pulls the first chunk itself
-   (`anext`) before responding, so errors that happen before any output still return
-   404 / 502 / 504. It then returns a `StreamingResponse` that sends each chunk as an SSE event
-   (`data: {...}`) and ends with `data: [DONE]`. If the provider fails mid-stream, the 200 status has
-   already been sent, so an error event is sent instead and the stream ends without `[DONE]`.
+3. **Authentication:** the `require_api_key` dependency hashes the key (SHA-256) and looks for an
+   active (not revoked) key with that hash. Missing or no match → **401**. Database unavailable →
+   **503** (fails closed). On success, the route receives the key's row.
+4. The route starts a timer, creates a `LogEntry` (model, provider, stream, `api_key_id`) and
+   schedules it to be written **after** the response, as a background task.
+5. If `stream` is false: the route calls `provider.chat(request)`.
+   - **Translate in:** `OllamaProvider` converts the request to Ollama's format (`max_tokens` →
+     `options.num_predict`; optional fields are only sent if the client set them).
+   - The provider calls Ollama's `/api/chat` with one shared `httpx.AsyncClient`.
+   - **Translate out:** the reply becomes an OpenAI `ChatCompletionResponse` (`id`, `created`,
+     `usage` from `prompt_eval_count` / `eval_count`, `finish_reason` from `done_reason`).
+   - The route copies token counts and latency into the log entry and returns the response.
+6. If `stream` is true: the route calls `provider.chat_stream()`, which reads Ollama's NDJSON stream
+   and yields OpenAI-format chunks. The route pulls the first chunk itself (`anext`) before
+   responding, so errors before any output still return 404 / 502 / 504. It then returns a
+   `StreamingResponse` that sends each chunk as an SSE event (`data: {...}`) and ends with
+   `data: [DONE]`. Latency is recorded when the stream ends.
+7. **On provider failure:** the provider raises a gateway error; the route returns the matching
+   status as JSON (see Section 6) and records the error in the log entry.
+8. After the response is sent, the background task inserts the log row. If that fails, the error
+   is written to the server log and the request is unaffected.
 
 ## 5. Components
 
 | File | Responsibility |
 |---|---|
-| `app/main.py` | Creates the app and the provider; defines routes (`/health`, `/v1/chat/completions`); chooses full or streamed responses; formats SSE events; maps provider errors to HTTP status codes; closes the provider on shutdown (`lifespan`). |
-| `app/schemas.py` | Pydantic models for the OpenAI request, response and streaming chunk formats; used to validate requests. |
-| `app/config.py` | Loads settings (`OLLAMA_URL`, `REQUEST_TIMEOUT`) from env vars, `.env` or defaults. |
-| `app/providers/base.py` | The `Provider` contract (abstract `async chat()` and `chat_stream()`, plus `close()`) and the gateway error types. |
-| `app/providers/ollama.py` | `OllamaProvider`: translates requests and responses, calls Ollama with a shared HTTP client (normal and streaming), converts httpx errors into gateway errors. |
-| `tests/` | Unit tests for translation and API tests using fake providers. |
-
-## 6. Error handling
-
-| What went wrong | Gateway error | HTTP status | Whose fault |
-|---|---|---|---|
-| Invalid request body (missing field, bad role) | (FastAPI validation) | 422 | Client |
-| Requested model does not exist | `ModelNotFound` | 404 | Client |
-| Ollama not running / unreachable / returned a 5xx | `ProviderUnavailable` | 502 | Provider |
-| Ollama slower than `REQUEST_TIMEOUT` | `ProviderTimeout` | 504 | Provider |
-| Provider fails after streaming started | `ProviderError` | 200 already sent → error event in the stream | Provider |
-
-Each provider converts its own library's errors into these types, so routes never depend on a
-provider's internals. Rule: blame whoever caused the problem; clients should retry 5xx, never 4xx.
-When streaming, `REQUEST_TIMEOUT` applies to the wait between chunks, not to the whole answer.
-
-## 7. Decisions
-
-| # | Decision | Why | Alternative rejected |
-|---|---|---|---|
-| D1 | Ollama runs natively on the Mac; the gateway reaches it via `host.docker.internal` when in Docker | Containers on macOS can't use the Apple GPU, so Ollama in Docker is CPU-only and much slower | Ollama in a container (kept as an option for CI/Linux) |
-| D2 | `llama3.2:3b` for development | The project is about infrastructure, not answer quality; a small model keeps tests and load tests fast | Larger 8B models |
-| D3 | Async throughout (FastAPI, httpx; later async Redis and Postgres) | The gateway mostly waits on the network; one blocking call would freeze every request | Sync frameworks with a thread per request |
-| D4 | Python 3.14 in a project venv, versions pinned with `pip freeze` | Brand-new Python releases can lack ready-made packages; pinned versions make CI and Docker match local | Shared system Python, unpinned versions |
-| D5 | Adapter pattern: our own OpenAI-format models, each provider translates to and from its native API | Same response, usage and errors for every provider, without trusting each provider's compatibility layer | Pass-through to Ollama's own `/v1` endpoint |
-
-## 8. Testing
-
-- **Unit tests** (`tests/test_ollama_translation.py`) check request and response translation using
-  fixed fake Ollama data.
-- **API tests** (`tests/test_api.py`) use FastAPI's `TestClient` and replace the real provider with a
-  `FakeProvider` via `monkeypatch`, covering `/health`, a successful chat, 422 validation, and the
-  404 / 502 / 504 error mapping.
-- **Streaming tests** check SSE output and `[DONE]`, an error before the first chunk (→ 404), and an
-  error mid-stream (→ error event, no `[DONE]`), using fake providers.
-- **No test calls Ollama:** tests are fast and deterministic (LLM output is random), run in CI without
-  a GPU, and a failure always points at our own code.
-- **CI** (GitHub Actions) runs the tests, builds the Docker image and smoke-tests `/health` on every
-  pull request and push to `main`.
-- Manual end-to-end checks: `scripts/try_openai_sdk.py` and `scripts/try_openai_stream.py` (official
-  OpenAI SDK), `scripts/try_stream.py` (provider streaming directly).
-
-Run: `python -m pytest -v`
-
-## 9. Planned
-
-- **Week 2:** API keys per client, Postgres request logging.
-- **Week 3:** Redis rate limiter and exact-match cache, more providers (Gemini, Groq, OpenAI), routing by model, retries, fallback, circuit breaker.
-- **Week 4:** semantic cache, metrics endpoint, React dashboard, load test.
-- **Week 5:** chaos test, deployment, README with benchmarks, demo video.
+| `app/main.py` | Creates the app, provider and logger; defines routes (`/health` public, `/v1/chat/completions` authenticated); chooses full or streamed responses; formats SSE; maps provider errors to status codes; schedules request logs; closes the HTTP client and database pool on shutdown. |
+| `app/auth.py` | Key generation and SHA-256 hashing; `require_api_key` dependency (Bearer header, key lookup, 401 / 503). |
+| `app/schemas.py` | Pydantic models for the OpenAI request, response and streaming chunk formats. |
+| `app/config.py` | Settings (`OLLAMA_URL`, `REQUEST_TIMEOUT`, `DATABASE_URL`) from env vars, `.env` or defaults; ignores other keys in `.env`. |
+| `app/db.py` | Async SQLAlchemy engine (connection pool, asyncpg driver), session factory, `Base`. |
+| `app/models.py` | Table classes: `RequestLog` (`requests`) and `ApiKey` (`api_keys`). |
+| `app/request_log.py` | `LogEntry` dataclass and `RequestLogger`, which inserts one row and never raises. |
+| `app/providers/base.py` | The `Provider` contract (abstract `chat()` and `chat_stream()`, plus `close()`) and the gateway error types.
