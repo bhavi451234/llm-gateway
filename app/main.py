@@ -3,17 +3,17 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import BackgroundTasks, FastAPI, Depends
+from fastapi import BackgroundTasks, Depends, FastAPI
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
+from app.auth import require_api_key
 from app.config import settings
 from app.db import engine
+from app.models import ApiKey
 from app.providers.base import ModelNotFound, ProviderError, ProviderTimeout
 from app.providers.ollama import OllamaProvider
 from app.request_log import LogEntry, RequestLogger
-from app.auth import require_api_key
-from app.models import ApiKey
 from app.schemas import ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse
 
 PROVIDER_NAME = "ollama"
@@ -78,7 +78,9 @@ async def sse_events(
 
 @app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
 async def chat_completions(
-    request: ChatCompletionRequest, background_tasks: BackgroundTasks, api_key: ApiKey = Depends(require_api_key)
+    request: ChatCompletionRequest,
+    background_tasks: BackgroundTasks,
+    api_key: ApiKey = Depends(require_api_key),
 ) -> ChatCompletionResponse | StreamingResponse | JSONResponse:
     start = time.perf_counter()
     entry = LogEntry(
@@ -87,6 +89,7 @@ async def chat_completions(
         stream=request.stream,
         status_code=200,
         latency_ms=0,
+        api_key_id=api_key.id,
     )
     background_tasks.add_task(request_logger.log, entry)
 
