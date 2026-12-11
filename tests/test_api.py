@@ -5,6 +5,9 @@ from app.request_log import LogEntry
 
 import json
 
+from app.auth import require_api_key
+from app.models import ApiKey
+
 import app.main as main
 from app.providers.base import ModelNotFound, Provider, ProviderTimeout, ProviderUnavailable
 from app.schemas import (
@@ -58,6 +61,15 @@ class FakeLogger:
 
     async def log(self, entry: LogEntry) -> None:
         self.entries.append(entry)
+
+FAKE_KEY = ApiKey(id=1, name="test", key_hash="x" * 64, key_prefix="sk-gw-test")
+
+
+@pytest.fixture(autouse=True)
+def authenticated():
+    main.app.dependency_overrides[require_api_key] = lambda: FAKE_KEY
+    yield
+    main.app.dependency_overrides.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -171,6 +183,7 @@ def test_successful_chat_is_logged(fake_logger, monkeypatch):
     assert entry.prompt_tokens == 1
     assert entry.completion_tokens == 2
     assert entry.error is None
+    assert entry.api_key_id == 1
 
 
 def test_provider_error_is_logged(fake_logger, monkeypatch):

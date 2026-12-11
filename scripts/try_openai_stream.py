@@ -1,6 +1,11 @@
 from openai import OpenAI
+import os
 
-client = OpenAI(base_url="http://localhost:8000/v1", api_key="not-needed-yet")
+from dotenv import load_dotenv
+
+load_dotenv()
+
+client = OpenAI(base_url="http://localhost:8000/v1", api_key=os.environ["GATEWAY_API_KEY"])
 
 stream = client.chat.completions.create(
     model="llama3.2:3b",

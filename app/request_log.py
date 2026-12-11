@@ -17,6 +17,7 @@ class LogEntry:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     error: str | None = None
+    api_key_id: int | None = None
 
 
 class RequestLogger:
