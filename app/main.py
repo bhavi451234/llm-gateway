@@ -15,6 +15,7 @@ from app.providers.base import ModelNotFound, ProviderError, ProviderTimeout
 from app.providers.ollama import OllamaProvider
 from app.request_log import LogEntry, RequestLogger
 from app.schemas import ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse
+from app.redis_client import redis
 
 PROVIDER_NAME = "ollama"
 
@@ -27,6 +28,7 @@ async def lifespan(app: FastAPI):
     yield
     await provider.close()
     await engine.dispose()
+    await redis.close()
 
 
 app = FastAPI(title="LLM Gateway", lifespan=lifespan)
