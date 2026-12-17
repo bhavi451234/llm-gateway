@@ -83,4 +83,81 @@ Client ──HTTP──► │ uvicorn ──► FastAPI app ──► require_a
 | `app/db.py` | Async SQLAlchemy engine (connection pool, asyncpg driver), session factory, `Base`. |
 | `app/models.py` | Table classes: `RequestLog` (`requests`) and `ApiKey` (`api_keys`). |
 | `app/request_log.py` | `LogEntry` dataclass and `RequestLogger`, which inserts one row and never raises. |
-| `app/providers/base.py` | The `Provider` contract (abstract `chat()` and `chat_stream()`, plus `close()`) and the gateway error types.
+| `app/providers/base.py` | The `Provider` contract (abstract `chat()` and `chat_stream()`, plus `close()`) and the gateway error types. |
+| `app/providers/ollama.py` | `OllamaProvider`: translation, calls to Ollama (normal and streaming), httpx errors → gateway errors. |
+| `migrations/` | Alembic migrations: create `requests`, create `api_keys`, add `requests.api_key_id`. |
+| `scripts/` | Admin and manual-check scripts (`create_api_key.py`, `check_db.py`, SDK and streaming checks). |
+| `tests/` | Unit and API tests using fake providers, a fake logger and a faked key check. |
+
+## 6. Data model
+
+**`api_keys`**: `id`, `name`, `key_hash` (SHA-256 hex, unique), `key_prefix` (first 10 characters,
+for display), `created_at`, `revoked_at` (`NULL` = active). The plain key is shown once at creation
+and never stored.
+
+**`requests`**: `id`, `created_at` (timestamptz, UTC), `model`, `provider`, `stream`, `status_code`,
+`latency_ms`, `prompt_tokens`, `completion_tokens` (nullable: errors and streams have none),
+`error`, `api_key_id` (foreign key to `api_keys.id`, indexed).
+
+## 7. Error handling
+
+| What went wrong | Where it's caught | HTTP status | Whose fault |
+|---|---|---|---|
+| Invalid request body (missing field, bad role) | FastAPI validation | 422 | Client |
+| Missing, unknown or revoked API key | `require_api_key` | 401 (same message for unknown and revoked) | Client |
+| Database unavailable during the key check | `require_api_key` | 503 (fail closed) | Gateway |
+| Requested model does not exist | `ModelNotFound` | 404 | Client |
+| Ollama not running / unreachable / returned a 5xx | `ProviderUnavailable` | 502 | Provider |
+| Ollama slower than `REQUEST_TIMEOUT` | `ProviderTimeout` | 504 | Provider |
+| Provider fails after streaming started | `ProviderError` in the stream | 200 already sent → error event, no `[DONE]` | Provider |
+| Database unavailable while writing a log | `RequestLogger` | none (request unaffected; error in server log) | Gateway |
+
+Each provider converts its own library's errors into gateway errors, so routes never depend on a
+provider's internals. Rule: blame whoever caused the problem; clients should retry 5xx, never 4xx.
+Security checks fail closed; side jobs (logging) never fail a request.
+
+## 8. Decisions
+
+| # | Decision | Why | Alternative rejected |
+|---|---|---|---|
+| D1 | Ollama runs natively on the Mac; the gateway reaches it via `host.docker.internal` when in Docker | Containers on macOS can't use the Apple GPU, so Ollama in Docker is CPU-only and much slower | Ollama in a container (kept as an option for CI/Linux) |
+| D2 | `llama3.2:3b` for development | The project is about infrastructure, not answer quality; a small model keeps tests and load tests fast | Larger 8B models |
+| D3 | Async throughout (FastAPI, httpx, asyncpg) | The gateway mostly waits on the network; one blocking call would freeze every request | Sync frameworks with a thread per request |
+| D4 | Python 3.14 in a project venv; runtime and dev requirements pinned separately | Pinned versions make CI and Docker match local; the image only installs what it runs | Shared system Python, unpinned versions |
+| D5 | Adapter pattern: our own OpenAI-format models, each provider translates to and from its native API | Same response, usage and errors for every provider | Pass-through to Ollama's own `/v1` endpoint |
+| D6 | Postgres with SQLAlchemy 2.0 async (asyncpg) and Alembic migrations | Permanent, queryable history; typed table classes; versioned schema changes reviewed in PRs | Raw SQL with asyncpg; `create_all()` without migrations |
+| D7 | Request logs written by a background task after the response; logger failures are caught and logged | Logging must never add latency or fail a request | Insert before responding; in-memory queue + batch writer |
+| D8 | API keys stored only as SHA-256 hashes; Bearer check as a FastAPI dependency; fails closed | A database leak must not leak usable keys; long random keys make a fast hash safe; security checks never fail open | Plain-text keys; bcrypt/argon2 (meant for human passwords) |
+
+## 9. Testing and CI
+
+- **Unit tests** check request/response translation and the key helpers (unique, prefixed keys;
+  stable 64-character hashes).
+- **API tests** use FastAPI's `TestClient` with a `FakeProvider`, a `FakeLogger` (autouse fixture)
+  and `dependency_overrides` for the key check. They cover `/health`, success, 422, 404 / 502 / 504
+  mapping, streaming (`[DONE]`, errors before and during a stream) and what gets logged.
+- **Auth tests** cover 401 (missing and invalid key) and 503 (database down) by faking only the
+  key lookup; the logger test proves a database failure is swallowed and logged.
+- **No test needs Ollama or Postgres:** tests are fast, deterministic and run anywhere.
+- **CI** (GitHub Actions, 10-minute job timeouts) runs the tests, builds the Docker image and
+  smoke-tests `/health` on every pull request and push to `main`.
+- Manual end-to-end checks: `scripts/try_openai_sdk.py`, `scripts/try_openai_stream.py`,
+  `scripts/try_stream.py`.
+
+Run: `python -m pytest -v`
+
+## 10. Operations
+
+- Start Postgres: `docker compose up -d postgres`.
+- **Migrate first, then deploy code:** `alembic upgrade head` (or
+  `docker compose run --rm gateway alembic upgrade head` for the containerized stack).
+- Create a key: `python -m scripts.create_api_key <name>` (shown once).
+- Full stack: `docker compose up -d --build`; the gateway waits for Postgres to be healthy.
+- `docker compose down -v` erases the database volume; use only when that is intended.
+
+## 11. Planned
+
+- **Week 3:** Redis rate limiter (per key) and exact-match cache, more providers (Gemini, Groq,
+  OpenAI), routing by model, retries, fallback, circuit breaker.
+- **Week 4:** semantic cache, metrics endpoint, React dashboard, load test.
+- **Week 5:** chaos test, deployment, README with benchmarks, demo video.
