@@ -8,6 +8,8 @@ import json
 from app.auth import require_api_key
 from app.models import ApiKey
 
+from app.rate_limit import enforce_rate_limit
+
 import app.main as main
 from app.providers.base import ModelNotFound, Provider, ProviderTimeout, ProviderUnavailable
 from app.schemas import (
@@ -68,9 +70,9 @@ FAKE_KEY = ApiKey(id=1, name="test", key_hash="x" * 64, key_prefix="sk-gw-test")
 @pytest.fixture(autouse=True)
 def authenticated():
     main.app.dependency_overrides[require_api_key] = lambda: FAKE_KEY
+    main.app.dependency_overrides[enforce_rate_limit] = lambda: None
     yield
     main.app.dependency_overrides.clear()
-
 
 @pytest.fixture(autouse=True)
 def fake_logger(monkeypatch):

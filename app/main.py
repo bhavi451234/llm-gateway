@@ -3,7 +3,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import BackgroundTasks, Depends, FastAPI
+from fastapi import BackgroundTasks, Depends, FastAPI, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
@@ -13,9 +13,10 @@ from app.db import engine
 from app.models import ApiKey
 from app.providers.base import ModelNotFound, ProviderError, ProviderTimeout
 from app.providers.ollama import OllamaProvider
+from app.rate_limit import RateLimitResult, enforce_rate_limit, rate_limit_headers
+from app.redis_client import redis
 from app.request_log import LogEntry, RequestLogger
 from app.schemas import ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse
-from app.redis_client import redis
 
 PROVIDER_NAME = "ollama"
 
@@ -28,7 +29,7 @@ async def lifespan(app: FastAPI):
     yield
     await provider.close()
     await engine.dispose()
-    await redis.close()
+    await redis.aclose()
 
 
 app = FastAPI(title="LLM Gateway", lifespan=lifespan)
@@ -82,9 +83,13 @@ async def sse_events(
 async def chat_completions(
     request: ChatCompletionRequest,
     background_tasks: BackgroundTasks,
+    response: Response,
     api_key: ApiKey = Depends(require_api_key),
+    rate_limit: RateLimitResult | None = Depends(enforce_rate_limit),
 ) -> ChatCompletionResponse | StreamingResponse | JSONResponse:
     start = time.perf_counter()
+    headers = rate_limit_headers(rate_limit)
+    response.headers.update(headers)
     entry = LogEntry(
         model=request.model,
         provider=PROVIDER_NAME,
@@ -94,22 +99,26 @@ async def chat_completions(
         api_key_id=api_key.id,
     )
     background_tasks.add_task(request_logger.log, entry)
-
     try:
         if request.stream:
             chunks = provider.chat_stream(request)
             first_chunk = await anext(chunks)
             return StreamingResponse(
-                sse_events(first_chunk, chunks, entry, start), media_type="text/event-stream"
+                sse_events(first_chunk, chunks, entry, start),
+                media_type="text/event-stream",
+                headers=headers,
             )
-
-        response = await provider.chat(request)
-        entry.prompt_tokens = response.usage.prompt_tokens
-        entry.completion_tokens = response.usage.completion_tokens
+        result = await provider.chat(request)
+        entry.prompt_tokens = result.usage.prompt_tokens
+        entry.completion_tokens = result.usage.completion_tokens
         entry.latency_ms = elapsed_ms(start)
-        return response
+        return result
     except ProviderError as exc:
         entry.status_code = error_status(exc)
         entry.error = str(exc)
         entry.latency_ms = elapsed_ms(start)
-        return JSONResponse(status_code=entry.status_code, content={"detail": str(exc)})
+        return JSONResponse(
+            status_code=entry.status_code,
+            content={"detail": str(exc)},
+            headers=headers,
+        )
