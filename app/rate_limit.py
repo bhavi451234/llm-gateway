@@ -1,6 +1,15 @@
+import logging
 from dataclasses import dataclass
 
+from fastapi import Depends, HTTPException
+from redis.exceptions import RedisError
+
+from app.auth import require_api_key
+from app.config import settings
+from app.models import ApiKey
 from app.redis_client import redis
+
+logger = logging.getLogger(__name__)
 
 TOKEN_BUCKET_LUA = """
 local key = KEYS[1]
@@ -60,3 +69,31 @@ async def check_rate_limit(api_key_id: int, capacity: int, refill_per_minute: fl
         remaining=remaining,
         retry_after=retry_after,
     )
+
+
+def rate_limit_headers(result: RateLimitResult | None) -> dict[str, str]:
+    if result is None:
+        return {}
+    return {
+        "X-RateLimit-Limit": str(result.limit),
+        "X-RateLimit-Remaining": str(result.remaining),
+    }
+
+
+async def enforce_rate_limit(api_key: ApiKey = Depends(require_api_key)) -> RateLimitResult | None:
+    try:
+        result = await check_rate_limit(
+            api_key_id=api_key.id,
+            capacity=settings.rate_limit_capacity,
+            refill_per_minute=settings.rate_limit_per_minute,
+        )
+    except RedisError:
+        logger.warning("Rate limiter unavailable, allowing request", exc_info=True)
+        return None
+    if not result.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Rate limit exceeded",
+            headers={**rate_limit_headers(result), "Retry-After": str(result.retry_after)},
+        )
+    return result
