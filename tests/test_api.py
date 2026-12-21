@@ -8,6 +8,13 @@ import json
 from app.auth import require_api_key
 from app.models import ApiKey
 
+from app.rate_limit import enforce_rate_limit
+
+from redis.exceptions import ConnectionError as RedisConnectionError
+
+from app import rate_limit
+from app.rate_limit import RateLimitResult
+
 import app.main as main
 from app.providers.base import ModelNotFound, Provider, ProviderTimeout, ProviderUnavailable
 from app.schemas import (
@@ -68,9 +75,9 @@ FAKE_KEY = ApiKey(id=1, name="test", key_hash="x" * 64, key_prefix="sk-gw-test")
 @pytest.fixture(autouse=True)
 def authenticated():
     main.app.dependency_overrides[require_api_key] = lambda: FAKE_KEY
+    main.app.dependency_overrides[enforce_rate_limit] = lambda: None
     yield
     main.app.dependency_overrides.clear()
-
 
 @pytest.fixture(autouse=True)
 def fake_logger(monkeypatch):
@@ -216,3 +223,63 @@ def test_mid_stream_error_is_logged(fake_logger, monkeypatch):
     entry = fake_logger.entries[0]
     assert entry.status_code == 200
     assert entry.error == "Ollama is unavailable"
+
+
+
+RATE_LIMIT_BODY = {"model": "llama3.2:3b", "messages": [{"role": "user", "content": "Hi"}]}
+
+
+def fake_check_rate_limit(result=None, error=None):
+    async def fake(api_key_id, capacity, refill_per_minute):
+        if error is not None:
+            raise error
+        return result
+    return fake
+
+
+class MustNotBeCalledProvider:
+    async def chat(self, request):
+        raise AssertionError("provider must not be called")
+
+    def chat_stream(self, request):
+        raise AssertionError("provider must not be called")
+
+
+def test_allowed_request_has_rate_limit_headers(monkeypatch):
+    main.app.dependency_overrides.pop(enforce_rate_limit)
+    allowed = RateLimitResult(allowed=True, limit=10, remaining=7, retry_after=0)
+    monkeypatch.setattr(rate_limit, "check_rate_limit", fake_check_rate_limit(result=allowed))
+    monkeypatch.setattr(main, "provider", FakeProvider())
+
+    response = TestClient(main.app).post("/v1/chat/completions", json=RATE_LIMIT_BODY)
+
+    assert response.status_code == 200
+    assert response.headers["X-RateLimit-Limit"] == "10"
+    assert response.headers["X-RateLimit-Remaining"] == "7"
+
+
+def test_empty_bucket_returns_429_without_calling_provider(monkeypatch):
+    main.app.dependency_overrides.pop(enforce_rate_limit)
+    refused = RateLimitResult(allowed=False, limit=10, remaining=0, retry_after=6)
+    monkeypatch.setattr(rate_limit, "check_rate_limit", fake_check_rate_limit(result=refused))
+    monkeypatch.setattr(main, "provider", MustNotBeCalledProvider())
+
+    response = TestClient(main.app).post("/v1/chat/completions", json=RATE_LIMIT_BODY)
+
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == "6"
+    assert response.headers["X-RateLimit-Remaining"] == "0"
+
+
+def test_redis_down_fails_open(monkeypatch, caplog):
+    main.app.dependency_overrides.pop(enforce_rate_limit)
+    monkeypatch.setattr(
+        rate_limit, "check_rate_limit", fake_check_rate_limit(error=RedisConnectionError("down"))
+    )
+    monkeypatch.setattr(main, "provider", FakeProvider())
+
+    response = TestClient(main.app).post("/v1/chat/completions", json=RATE_LIMIT_BODY)
+
+    assert response.status_code == 200
+    assert "X-RateLimit-Limit" not in response.headers
+    assert "Rate limiter unavailable" in caplog.text
