@@ -18,6 +18,7 @@ class LogEntry:
     completion_tokens: int | None = None
     error: str | None = None
     api_key_id: int | None = None
+    cache_hit: bool = False
 
 
 class RequestLogger:

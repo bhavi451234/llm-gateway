@@ -17,6 +17,7 @@ from app.rate_limit import RateLimitResult, enforce_rate_limit, rate_limit_heade
 from app.redis_client import redis
 from app.request_log import LogEntry, RequestLogger
 from app.schemas import ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse
+from app.cache import cache_key, get_cached, is_cacheable, set_cached
 
 PROVIDER_NAME = "ollama"
 
@@ -108,10 +109,25 @@ async def chat_completions(
                 media_type="text/event-stream",
                 headers=headers,
             )
+
+        redis_key = cache_key(api_key.id, request) if is_cacheable(request) else None
+        if redis_key is not None:
+            cached = await get_cached(redis_key)
+            if cached is not None:
+                entry.cache_hit = True
+                entry.prompt_tokens = cached.usage.prompt_tokens
+                entry.completion_tokens = cached.usage.completion_tokens
+                entry.latency_ms = elapsed_ms(start)
+                response.headers["X-Cache"] = "HIT"
+                return cached
+            response.headers["X-Cache"] = "MISS"
+
         result = await provider.chat(request)
         entry.prompt_tokens = result.usage.prompt_tokens
         entry.completion_tokens = result.usage.completion_tokens
         entry.latency_ms = elapsed_ms(start)
+        if redis_key is not None:
+            await set_cached(redis_key, result)
         return result
     except ProviderError as exc:
         entry.status_code = error_status(exc)
