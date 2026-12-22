@@ -5,6 +5,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
 
+from sqlalchemy import ForeignKey, String, false
+
 
 class RequestLog(Base):
     __tablename__ = "requests"
@@ -20,7 +22,7 @@ class RequestLog(Base):
     completion_tokens: Mapped[int | None]
     error: Mapped[str | None]
     api_key_id: Mapped[int | None] = mapped_column(ForeignKey("api_keys.id"), index=True)
-
+    cache_hit: Mapped[bool] = mapped_column(server_default=false())
 
 class ApiKey(Base):
     __tablename__ = "api_keys"
