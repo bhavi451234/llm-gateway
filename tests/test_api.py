@@ -5,6 +5,8 @@ from app.request_log import LogEntry
 
 import json
 
+from app.providers.base import ProviderUnavailable
+
 from app.auth import require_api_key
 from app.models import ApiKey
 
@@ -283,3 +285,82 @@ def test_redis_down_fails_open(monkeypatch, caplog):
     assert response.status_code == 200
     assert "X-RateLimit-Limit" not in response.headers
     assert "Rate limiter unavailable" in caplog.text
+
+
+
+CACHEABLE_BODY = {"model": "llama3.2:3b", "messages": [{"role": "user", "content": "Hi"}], "temperature": 0}
+
+
+class FakeCache:
+    def __init__(self):
+        self.store = {}
+
+    async def get(self, key):
+        return self.store.get(key)
+
+    async def set(self, key, response):
+        self.store[key] = response
+
+
+@pytest.fixture
+def fake_cache(monkeypatch):
+    fake = FakeCache()
+    monkeypatch.setattr(main, "get_cached", fake.get)
+    monkeypatch.setattr(main, "set_cached", fake.set)
+    return fake
+
+
+class CountingProvider(FakeProvider):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    async def chat(self, request):
+        self.calls += 1
+        return await super().chat(request)
+
+
+class AlwaysFailsProvider:
+    async def chat(self, request):
+        raise ProviderUnavailable("down")
+
+    def chat_stream(self, request):
+        raise ProviderUnavailable("down")
+
+
+def test_identical_request_is_served_from_cache(monkeypatch, fake_cache):
+    provider = CountingProvider()
+    monkeypatch.setattr(main, "provider", provider)
+    client = TestClient(main.app)
+
+    first = client.post("/v1/chat/completions", json=CACHEABLE_BODY)
+    second = client.post("/v1/chat/completions", json=CACHEABLE_BODY)
+
+    assert first.headers["X-Cache"] == "MISS"
+    assert second.headers["X-Cache"] == "HIT"
+    assert second.json() == first.json()
+    assert provider.calls == 1
+    assert [entry.cache_hit for entry in main.request_logger.entries] == [False, True]
+
+
+def test_non_zero_temperature_skips_cache(monkeypatch, fake_cache):
+    provider = CountingProvider()
+    monkeypatch.setattr(main, "provider", provider)
+    client = TestClient(main.app)
+    body = {**CACHEABLE_BODY, "temperature": 0.9}
+
+    first = client.post("/v1/chat/completions", json=body)
+    client.post("/v1/chat/completions", json=body)
+
+    assert "X-Cache" not in first.headers
+    assert provider.calls == 2
+    assert fake_cache.store == {}
+
+
+def test_provider_error_is_not_cached(monkeypatch, fake_cache):
+    monkeypatch.setattr(main, "provider", AlwaysFailsProvider())
+
+    response = TestClient(main.app).post("/v1/chat/completions", json=CACHEABLE_BODY)
+
+    assert response.status_code == 502
+    assert fake_cache.store == {}
