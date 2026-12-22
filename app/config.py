@@ -10,6 +10,7 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     rate_limit_capacity: int = 10
     rate_limit_per_minute: float = 10.0
+    cache_ttl_seconds: int = 3600
 
 
 settings = Settings()
